@@ -22,7 +22,8 @@ fn get_aead_2022_padding_size(payload: &[u8]) -> usize {
     }
 
     if payload.is_empty() {
-        PADDING_RNG.with(|rng| rng.borrow_mut().gen::<usize>() % AEAD2022_MAX_PADDING_SIZE)
+        //PADDING_RNG.with(|rng| rng.borrow_mut().gen::<usize>() % AEAD2022_MAX_PADDING_SIZE)
+        PADDING_RNG.with(|rng| rng.borrow_mut().gen_range::<usize, _>(1..=AEAD2022_MAX_PADDING_SIZE))
     } else {
         0
     }

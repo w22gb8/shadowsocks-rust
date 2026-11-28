@@ -196,7 +196,12 @@ impl DecryptedReader {
 
 enum EncryptWriteState {
     AssemblePacket,
-    Writing { pos: usize },
+    /// `plain_len` records the length of the plaintext buffer that was assembled into the
+    /// pending ciphertext frame. It must be reported back to the caller when the frame is
+    /// fully sent, because the caller is allowed to retry `poll_write_encrypted` with a
+    /// longer buffer after `Poll::Pending` (e.g. tokio's `copy` appending freshly read data).
+    /// Only the bytes counted by `plain_len` were actually consumed.
+    Writing { pos: usize, plain_len: usize },
 }
 
 /// Writer wrapper that will encrypt data automatically
@@ -243,9 +248,12 @@ impl EncryptedWriter {
                     let n = self.buffer.len();
                     self.buffer.put_slice(buf);
                     self.cipher.encrypt_packet(&mut self.buffer[n..]);
-                    self.state = EncryptWriteState::Writing { pos: 0 };
+                    self.state = EncryptWriteState::Writing {
+                        pos: 0,
+                        plain_len: buf.len(),
+                    };
                 }
-                EncryptWriteState::Writing { ref mut pos } => {
+                EncryptWriteState::Writing { ref mut pos, plain_len } => {
                     while *pos < self.buffer.len() {
                         let n = ready!(Pin::new(&mut *stream).poll_write(cx, &self.buffer[*pos..]))?;
                         if n == 0 {
@@ -258,7 +266,10 @@ impl EncryptedWriter {
                     self.state = EncryptWriteState::AssemblePacket;
                     self.buffer.clear();
 
-                    return Ok(buf.len()).into();
+                    // Only the plaintext bytes that were assembled into this frame have been sent.
+                    // The caller may retry with a longer buffer after `Poll::Pending`, and those
+                    // extra bytes have NOT been encrypted into this frame yet.
+                    return Ok(plain_len).into();
                 }
             }
         }

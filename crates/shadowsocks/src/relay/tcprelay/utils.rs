@@ -9,12 +9,16 @@ use std::{
     io,
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use futures::ready;
 use log::{debug, trace};
 use pin_project::pin_project;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    time::{self, Instant, Sleep},
+};
 
 use crate::crypto::{CipherCategory, CipherKind};
 
@@ -187,11 +191,26 @@ pub fn alloc_plain_read_buffer(method: CipherKind) -> Box<[u8]> {
     vec![0u8; plain_read_buffer_size(method)].into_boxed_slice()
 }
 
+/// Maximum idle time of the remaining direction after the other direction has been shut down
+///
+/// Some peers (for example, SIP003 plugins) never close their side of a half-closed connection.
+/// Without this limit, the socket would stay in `FIN_WAIT_2` forever and hold a local port.
+pub const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug)]
 enum TransferState {
     Running(CopyBuffer),
     ShuttingDown(u64),
     Done(u64),
+}
+
+impl TransferState {
+    fn transferred(&self) -> u64 {
+        match *self {
+            Self::Running(ref buf) => buf.amt,
+            Self::ShuttingDown(count) | Self::Done(count) => count,
+        }
+    }
 }
 
 #[pin_project(project = CopyBidirectionalProj)]
@@ -202,6 +221,29 @@ struct CopyBidirectional<'a, A: ?Sized, B: ?Sized> {
     b: &'a mut B,
     a_to_b: TransferState,
     b_to_a: TransferState,
+    half_close_timeout: Duration,
+    half_close_timer: Option<Pin<Box<Sleep>>>,
+    half_close_transferred: u64,
+}
+
+impl<'a, A: ?Sized, B: ?Sized> CopyBidirectional<'a, A, B> {
+    fn new(
+        a: &'a mut A,
+        b: &'a mut B,
+        a_to_b_buffer_size: usize,
+        b_to_a_buffer_size: usize,
+        half_close_timeout: Duration,
+    ) -> Self {
+        Self {
+            a,
+            b,
+            a_to_b: TransferState::Running(CopyBuffer::new(a_to_b_buffer_size)),
+            b_to_a: TransferState::Running(CopyBuffer::new(b_to_a_buffer_size)),
+            half_close_timeout,
+            half_close_timer: None,
+            half_close_transferred: 0,
+        }
+    }
 }
 
 fn transfer_one_direction<A, B>(
@@ -242,17 +284,45 @@ where
             mut b,
             a_to_b,
             b_to_a,
+            half_close_timeout,
+            half_close_timer,
+            half_close_transferred,
         } = self.project();
 
         let poll_a_to_b = transfer_one_direction(cx, a_to_b, a.as_mut(), b.as_mut())?;
         let poll_b_to_a = transfer_one_direction(cx, b_to_a, b.as_mut(), a.as_mut())?;
 
-        // It is not a problem if ready! returns early because transfer_one_direction for the
-        // other direction will keep returning TransferState::Done(count) in future calls to poll
-        let a_to_b = ready!(poll_a_to_b);
-        let b_to_a = ready!(poll_b_to_a);
+        // transfer_one_direction for the finished direction will keep returning
+        // TransferState::Done(count) in future calls to poll
+        match (poll_a_to_b, poll_b_to_a) {
+            (Poll::Ready(a_to_b), Poll::Ready(b_to_a)) => return Poll::Ready(Ok((a_to_b, b_to_a))),
+            (Poll::Pending, Poll::Pending) => return Poll::Pending,
+            _ => {}
+        }
 
-        Poll::Ready(Ok((a_to_b, b_to_a)))
+        // One direction has been shut down, the other one is still running.
+        // Restart the idle timer whenever the remaining direction makes progress.
+        let transferred = a_to_b.transferred() + b_to_a.transferred();
+        let timer = match half_close_timer {
+            Some(timer) => {
+                if transferred != *half_close_transferred {
+                    timer.as_mut().reset(Instant::now() + *half_close_timeout);
+                    *half_close_transferred = transferred;
+                }
+                timer
+            }
+            None => {
+                *half_close_transferred = transferred;
+                half_close_timer.insert(Box::pin(time::sleep(*half_close_timeout)))
+            }
+        };
+
+        ready!(timer.as_mut().poll(cx));
+
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "half-closed connection idle timeout",
+        )))
     }
 }
 
@@ -299,6 +369,8 @@ where
 /// the other direction will continue.
 ///
 /// The future will complete successfully once both directions of communication has been shut down.
+/// After one direction has been shut down, the future fails with [`io::ErrorKind::TimedOut`] if the
+/// other direction stays idle for [`HALF_CLOSE_IDLE_TIMEOUT`].
 /// A direction is shut down when the reader reports EOF,
 /// at which point [`shutdown()`] is called on the corresponding writer. When finished,
 /// it will return a tuple of the number of bytes copied from encrypted to plain
@@ -324,12 +396,13 @@ where
     E: AsyncRead + AsyncWrite + Unpin + ?Sized,
     P: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    CopyBidirectional {
-        a: encrypted,
-        b: plain,
-        a_to_b: TransferState::Running(CopyBuffer::new(encrypted_read_buffer_size(method))),
-        b_to_a: TransferState::Running(CopyBuffer::new(plain_read_buffer_size(method))),
-    }
+    CopyBidirectional::new(
+        encrypted,
+        plain,
+        encrypted_read_buffer_size(method),
+        plain_read_buffer_size(method),
+        HALF_CLOSE_IDLE_TIMEOUT,
+    )
     .await
 }
 
@@ -344,6 +417,8 @@ where
 /// the other direction will continue.
 ///
 /// The future will complete successfully once both directions of communication has been shut down.
+/// After one direction has been shut down, the future fails with [`io::ErrorKind::TimedOut`] if the
+/// other direction stays idle for [`HALF_CLOSE_IDLE_TIMEOUT`].
 /// A direction is shut down when the reader reports EOF,
 /// at which point [`shutdown()`] is called on the corresponding writer. When finished,
 /// it will return a tuple of the number of bytes copied from encrypted to plain
@@ -365,11 +440,5 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    CopyBidirectional {
-        a,
-        b,
-        a_to_b: TransferState::Running(CopyBuffer::new(8192)),
-        b_to_a: TransferState::Running(CopyBuffer::new(8192)),
-    }
-    .await
+    CopyBidirectional::new(a, b, 8192, 8192, HALF_CLOSE_IDLE_TIMEOUT).await
 }
